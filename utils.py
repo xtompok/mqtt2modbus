@@ -14,6 +14,7 @@ def to_int16(reg):
 class ModbusFunc(Enum):
 	READ_HOLDING = auto()
 	READ_INPUT = auto()
+	READ_DISCRETE = auto()
 	SET_HOLDING = auto()
 
 
@@ -94,6 +95,22 @@ class SHT30Data(object):
 		return f"SHT30: temperature [deg C]: {self.temperature}, humidity [%RH]: {self.humidity}"
 	def to_dict(self):
 		return {"temperature": self.temperature, "humidity": self.humidity}
+
+@dataclass
+class IOData(object):
+	pin: int
+	state: int
+	name: str
+
+	@classmethod
+	def from_regs(cls,pin,regs,names):
+		if len(regs) != 1:
+			return None
+		return cls(pin = pin, state = regs[0], name = names.get(pin, f"io{pin}"))
+	def __str__(self):
+		return f"IO: pin: {self.pin}, name: {self.name}, state: {self.state}"
+	def to_dict(self):
+		return {"pin": self.pin, "name": self.name, "state": self.state}
 
 def load_config(filename,subpath="",config_dir=None):
 	if config_dir is None:

@@ -16,7 +16,7 @@ from pymodbus.exceptions import ModbusException
 
 import paho.mqtt.client as mqtt_client
 from paho.mqtt.enums import CallbackAPIVersion
-from utils import ModbusFunc, ModbusMsg, ModbusMsgBlock, ModuleStatus, ThermometerData, SHT30Data, load_config
+from utils import ModbusFunc, ModbusMsg, ModbusMsgBlock, ModuleStatus, ThermometerData, SHT30Data, IOData, load_config
 
 def _log_uncaught(atype, value, tb):
 	logger.error(f"Uncaught exception: {str(atype)} : {value}", exc_info=(atype, value, tb))
@@ -34,6 +34,10 @@ def _handle_uncaught_th(args):
 sys.excepthook = _handle_uncaught
 # add threading excepthook to handle exceptions raised in threads started as Thread.run
 threading.excepthook = _handle_uncaught_th
+
+# IO pins are discrete inputs 30 to 33, one pin per address.
+IO_BASE_REG = 30
+N_IO_PINS = 4
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mqtt2modbus")
@@ -106,6 +110,10 @@ def _execute_modbus_message(msg):
 			if m.func == ModbusFunc.READ_INPUT:
 				rq = _checked(client.read_input_registers(m.reg, count=m.nregs, device_id=m.unit))
 				resps.append(rq.registers)
+			if m.func == ModbusFunc.READ_DISCRETE:
+				rq = _checked(client.read_discrete_inputs(m.reg, count=m.nregs, device_id=m.unit))
+				# The bits come padded to whole bytes; an exception response gives none.
+				resps.append([] if rq.isError() else [int(bit) for bit in rq.bits[:m.nregs]])
 			if m.func == ModbusFunc.SET_HOLDING:
 				rq = _checked(client.write_registers(m.reg, [m.val], device_id=m.unit))
 				resps.append(rq.registers)
@@ -146,6 +154,17 @@ def publish_sht30(unit,resps):
 	logger.debug((unit,data))
 
 
+def publish_io(unit,pins,resps):
+	for pin,resp in zip(pins,resps):
+		data = IOData.from_regs(pin,resp,io_names.get(unit,{}))
+		if data is None:
+			# Pin not mapped by the firmware (exception 02 -> empty list).
+			continue
+		msg = {"id": "modbus", "type": "io", "unit": unit, "timestamp": time.time()} | data.to_dict()
+		mqtt.publish("modbus/io", json.dumps(msg))
+		logger.debug((unit,data))
+
+
 def read_status_regs():
 	threading.Timer(1,read_status_regs).start()
 	# Unavailable units cost a full bus timeout each, so a cycle may take
@@ -167,6 +186,13 @@ def read_status_regs():
 		if unit in SHT30_UNITS:
 			msgs = [ModbusMsg(unit=unit, func=ModbusFunc.READ_INPUT, reg = 40, nregs=2)]
 			mqtt_queue.put(ModbusMsgBlock(msgs=msgs, callback=publish_sht30))
+		pins = IO_PINS.get(unit)
+		if pins:
+			# One read per pin, so an unmapped pin does not fail the others.
+			msgs = [ModbusMsg(unit=unit, func=ModbusFunc.READ_DISCRETE, reg = IO_BASE_REG + pin, nregs=1)
+					for pin in pins]
+			mqtt_queue.put(ModbusMsgBlock(msgs=msgs,
+				callback=lambda unit,resps,pins=pins: publish_io(unit,pins,resps)))
 
 @click.command()
 @click.option('--config', default="default", type=str, help="Config file to use")
@@ -175,6 +201,8 @@ def main(config, config_dir):
 	global UNITS
 	global N_THERMOMETERS
 	global SHT30_UNITS
+	global IO_PINS
+	global io_names
 	global sht30_stale
 	global unavailable_units
 	global mqtt
@@ -192,12 +220,28 @@ def main(config, config_dir):
 	N_THERMOMETERS = int(cfg.get("n_thermometers", 2))
 	# Units carrying an SHT30 (input registers 40/41); optional, defaults to none.
 	SHT30_UNITS = cfg.get("sht30_units", []) or []
+	# IO pins to read per unit: {unit: [pin, ...]}, pin n is discrete input 30 + n.
+	# Optional; units not listed have no IO read out.
+	IO_PINS = {int(unit): [int(pin) for pin in pins]
+			for unit, pins in (cfg.get("io") or {}).items()}
+	for unit, pins in IO_PINS.items():
+		bad = [pin for pin in pins if not 0 <= pin < N_IO_PINS]
+		if bad:
+			raise click.UsageError(f"Config: unit {unit} has IO pins {bad} outside 0..{N_IO_PINS-1}")
 	sht30_stale = set()
 	# Units that did not answer the last request sent to them.
 	unavailable_units = set()
 
 
 	therm_names = load_config("therm_names",config_dir=config_dir)
+
+	# Optional names of the IO pins: {unit: {pin: name}}.
+	try:
+		io_names = load_config("io_names",config_dir=config_dir) or {}
+	except FileNotFoundError:
+		io_names = {}
+	io_names = {int(unit): {int(pin): name for pin, name in (pins or {}).items()}
+			for unit, pins in io_names.items()}
 
 	mqtt_queue = PriorityQueue()
 
