@@ -12,7 +12,7 @@ import click
 import systemd.daemon as sysd
 
 from pymodbus.client import ModbusSerialClient as ModbusClient
-from pymodbus.exceptions import ModbusIOException
+from pymodbus.exceptions import ModbusException
 
 import paho.mqtt.client as mqtt_client
 from paho.mqtt.enums import CallbackAPIVersion
@@ -66,37 +66,51 @@ def led_message(topic, userdata, msg):
 		pass
 
 def send_modbus_message(msg:ModbusMsg):
+	is_block = isinstance(msg, ModbusMsgBlock)
+	unit = msg.msgs[0].unit if is_block else msg.unit
+	# While a unit is unavailable only the status block is sent, as a probe;
+	# the other polls would just burn the bus timeout.
+	if is_block and unit in unavailable_units and msg.callback is not publish_status_regs:
+		return
 	logger.info(f"Sending meesage {msg}")
 	start = time.time()
+	try:
+		_execute_modbus_message(msg)
+	except ModbusException as e:
+		# No response (or a broken one): skip this unit and carry on with the next.
+		logger.warning(f"Unit {unit} is not available, skipping it: {e}")
+		unavailable_units.add(unit)
+		return
+	if unit in unavailable_units:
+		logger.info(f"Unit {unit} is available again")
+		unavailable_units.discard(unit)
+	logger.info(f"Took {time.time()-start:.2} seconds")
+
+def _checked(rq):
+	# Older pymodbus returns the IO exception instead of raising it.
+	if isinstance(rq, ModbusException):
+		raise rq
+	return rq
+
+def _execute_modbus_message(msg):
 	if isinstance(msg, ModbusMsg):
 		if msg.func == ModbusFunc.SET_HOLDING:
-			rq = client.write_registers(msg.reg, [msg.val], device_id=msg.unit)
+			_checked(client.write_registers(msg.reg, [msg.val], device_id=msg.unit))
 
 	if isinstance(msg, ModbusMsgBlock):
 		resps = []
 		for m in msg.msgs:
 			if m.func == ModbusFunc.READ_HOLDING:
-				rq = client.read_holding_registers(m.reg, count=m.nregs, device_id=m.unit)
-				if type(rq) == ModbusIOException:
-					logger.warning(f"Unit {m.unit} got ModbusIOException: {rq}")
-					return 
+				rq = _checked(client.read_holding_registers(m.reg, count=m.nregs, device_id=m.unit))
 				resps.append(rq.registers)
 			if m.func == ModbusFunc.READ_INPUT:
-				rq = client.read_input_registers(m.reg, count=m.nregs, device_id=m.unit)
-				if type(rq) == ModbusIOException:
-					logger.warning(f"Unit {m.unit} ModbusIOException: {rq}")
-					return
+				rq = _checked(client.read_input_registers(m.reg, count=m.nregs, device_id=m.unit))
 				resps.append(rq.registers)
-
 			if m.func == ModbusFunc.SET_HOLDING:
-				rq = client.write_registers(m.reg, [m.val], device_id=m.unit)
-				if type(rq) == ModbusIOException:
-					logger.warning(f"Unit {m.unit} ModbusIOException: {rq}")
-					return
+				rq = _checked(client.write_registers(m.reg, [m.val], device_id=m.unit))
 				resps.append(rq.registers)
 		logger.info(f"Unit: {m.unit}, responses: {resps}")
 		msg.callback(m.unit,resps)
-	logger.info(f"Took {time.time()-start:.2} seconds")
 
 def publish_status_regs(unit,resp):
 	status = ModuleStatus.from_regs(resp)
@@ -133,6 +147,12 @@ def publish_sht30(unit,resps):
 
 
 def read_status_regs():
+	threading.Timer(1,read_status_regs).start()
+	# Unavailable units cost a full bus timeout each, so a cycle may take
+	# longer than the period; do not pile up polls behind an unfinished one.
+	if mqtt_queue.unfinished_tasks:
+		logger.debug("Previous poll cycle not finished, skipping this one")
+		return
 	for unit in UNITS:
 		msgs = []
 		msgs.append(ModbusMsg(unit=unit, func=ModbusFunc.READ_INPUT, reg = 5, nregs=4))
@@ -147,7 +167,6 @@ def read_status_regs():
 		if unit in SHT30_UNITS:
 			msgs = [ModbusMsg(unit=unit, func=ModbusFunc.READ_INPUT, reg = 40, nregs=2)]
 			mqtt_queue.put(ModbusMsgBlock(msgs=msgs, callback=publish_sht30))
-	threading.Timer(1,read_status_regs).start()
 
 @click.command()
 @click.option('--config', default="default", type=str, help="Config file to use")
@@ -157,6 +176,7 @@ def main(config, config_dir):
 	global N_THERMOMETERS
 	global SHT30_UNITS
 	global sht30_stale
+	global unavailable_units
 	global mqtt
 	global mqtt_queue
 	global client
@@ -173,6 +193,8 @@ def main(config, config_dir):
 	# Units carrying an SHT30 (input registers 40/41); optional, defaults to none.
 	SHT30_UNITS = cfg.get("sht30_units", []) or []
 	sht30_stale = set()
+	# Units that did not answer the last request sent to them.
+	unavailable_units = set()
 
 
 	therm_names = load_config("therm_names",config_dir=config_dir)
