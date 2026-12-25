@@ -234,6 +234,8 @@ def main(config, config_dir):
 
 
 	therm_names = load_config("therm_names",config_dir=config_dir)
+	# YAML parses an all-digit ROM key as an int; lookups use strings.
+	therm_names = {str(k): v for k, v in therm_names.items()}
 
 	# Optional names of the IO pins: {unit: {pin: name}}.
 	try:
